@@ -12,9 +12,11 @@
 #
 set -Eeuo pipefail
 IFS=$'\n\t'
-umask 077
+# 022, not 077: update-initramfs, depmod and dpkg must create world-readable files.
+# Our own state and log files are restricted explicitly.
+umask 022
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 STATE_DIR="/var/lib/kernel-fix"
 BACKUP_DIR="${STATE_DIR}/backups"
 ANCHOR_STATE="${STATE_DIR}/anchor-state"
@@ -22,6 +24,8 @@ GRUB_DEFAULT_FILE="/etc/default/grub"
 GRUB_CFG="/boot/grub/grub.cfg"
 GRUB_ENV="/boot/grub/grubenv"
 LOG_FILE="/var/log/kernel-fix.log"
+BOOT_DIR="/boot"
+MODULES_DIR="/lib/modules"
 
 RED=$'\033[31m'; YELLOW=$'\033[33m'; GREEN=$'\033[32m'
 BLUE=$'\033[34m'; RESET=$'\033[0m'; BOLD=$'\033[1m'
@@ -42,6 +46,12 @@ confirm() {
     [[ "$answer" =~ ^([yY]|[yY][eE][sS])$ ]]
 }
 have() { command -v "$1" >/dev/null 2>&1; }
+contains() {
+    local needle="$1" item
+    shift
+    for item in "$@"; do [[ "$item" == "$needle" ]] && return 0; done
+    return 1
+}
 
 check_os() {
     [[ -r /etc/os-release ]] || die "Cannot identify operating system."
@@ -67,7 +77,7 @@ version_sort() {
 
 kernel_releases() {
     local f
-    for f in /boot/vmlinuz-*; do
+    for f in "$BOOT_DIR"/vmlinuz-*; do
         [[ -e "$f" ]] || continue
         basename "$f" | sed 's/^vmlinuz-//'
     done | version_sort
@@ -98,33 +108,39 @@ package_install_date() {
 
 grub_entries() {
     [[ -r "$GRUB_CFG" ]] || return 0
-    # Print menu title and entry ID from generated grub.cfg. IDs are the reliable selector.
+    # Print "selector<TAB>title". Entries inside a submenu get "submenu-id>entry-id",
+    # which is the form grub-reboot and grub-set-default require.
     awk '
-      /^[[:space:]]*menuentry[[:space:]]/ {
-        line=$0
-        title=line
-        sub(/^[[:space:]]*menuentry[[:space:]]+/, "", title)
-        sub(/[[:space:]]+\$menuentry_id_option.*/, "", title)
-        gsub(/^'\''|'\''$/, "", title)
-        id=""
-        if (match(line, /--id[= ]+('\''[^'\'']+'\''|"[^"]+"|[^ ]+)/)) {
-          id=substr(line, RSTART, RLENGTH)
-          sub(/^.*--id[= ]+/, "", id)
-          gsub(/^'\''|'\''|"$/, "", id)
-        } else if (match(line, /\$menuentry_id_option[[:space:]]+('\''[^'\'']+'\''|"[^"]+")/)) {
-          id=substr(line, RSTART, RLENGTH)
-          sub(/^.*\$menuentry_id_option[[:space:]]+/, "", id)
-          gsub(/^'\''|'\''|"$/, "", id)
+      function entry_id(line,   s) {
+        if (!match(line, /(\$menuentry_id_option|--id)[ =]+\047[^\047]+\047/)) return ""
+        s = substr(line, RSTART, RLENGTH - 1)
+        sub(/^[^\047]*\047/, "", s)
+        return s
+      }
+      /\{[[:space:]]*$/ {
+        depth++
+        sm[depth] = ""
+        if ($0 ~ /^[[:space:]]*submenu[[:space:]]/) sm[depth] = entry_id($0)
+        if ($0 ~ /^[[:space:]]*menuentry[[:space:]]/) {
+          id = entry_id($0)
+          split($0, q, "\047")
+          if (id != "") {
+            path = ""
+            for (i = 1; i < depth; i++) if (sm[i] != "") path = path sm[i] ">"
+            print path id "\t" q[2]
+          }
         }
-        if (id != "") print id "\t" title
-      }' "$GRUB_CFG"
+        next
+      }
+      /^[[:space:]]*\}[[:space:]]*$/ { if (depth > 0) depth-- }
+    ' "$GRUB_CFG"
 }
 
 find_grub_id_for_kernel() {
-    local rel="$1" line id title
+    local rel="$1" id title
     while IFS=$'\t' read -r id title; do
-        [[ -n "$id" ]] || continue
-        if [[ "$id" == *"$rel"* || "$title" == *"$rel"* ]]; then
+        [[ "$title" == *"recovery mode"* ]] && continue
+        if [[ "$title" == *"Linux ${rel}" || "$id" == *"gnulinux-${rel}-advanced-"* ]]; then
             printf '%s\n' "$id"
             return 0
         fi
@@ -136,7 +152,7 @@ show_kernels() {
     local running latest nminus rel pkg status date initrd modules grubid marker
     running=$(uname -r)
     mapfile -t releases < <(kernel_releases)
-    ((${#releases[@]})) || { warn "No /boot/vmlinuz-* kernel images found."; return; }
+    ((${#releases[@]})) || { warn "No ${BOOT_DIR}/vmlinuz-* kernel images found."; return; }
     latest="${releases[-1]}"
     nminus=""
     ((${#releases[@]} >= 2)) && nminus="${releases[-2]}"
@@ -150,10 +166,11 @@ show_kernels() {
         pkg=$(kernel_package_for "$rel")
         status=$(package_status "$pkg")
         date=$(package_install_date "$pkg")
-        [[ -e "/boot/initrd.img-${rel}" ]] && initrd="present" || initrd="MISSING"
-        [[ -d "/lib/modules/${rel}" ]] && modules="present" || modules="MISSING"
+        [[ -e "${BOOT_DIR}/initrd.img-${rel}" ]] && initrd="present" || initrd="MISSING"
+        [[ -d "${MODULES_DIR}/${rel}" ]] && modules="present" || modules="MISSING"
         grubid=$(find_grub_id_for_kernel "$rel" 2>/dev/null || true)
         [[ -n "$grubid" ]] && grub="found" || grub="not found"
+        [[ -r "$GRUB_CFG" ]] || grub="unreadable"
         marker=""
         [[ "$rel" == "$running" ]] && marker="CURRENT"
         [[ -n "$nminus" && "$rel" == "$nminus" ]] && marker="${marker:+$marker,}N-1"
@@ -169,8 +186,202 @@ show_kernels() {
     fi
 }
 
+show_current() {
+    local running pkg
+    running=$(uname -r)
+    pkg=$(kernel_package_for "$running")
+    printf '\n%sCurrent (running) kernel%s\n' "$BOLD" "$RESET"
+    printf '  Release:      %s\n' "$running"
+    printf '  Build:        %s\n' "$(uname -v)"
+    printf '  Package:      %s (%s)\n' "${pkg:-unknown}" "$(package_status "$pkg")"
+    printf '  Command line: %s\n' "$(cat /proc/cmdline)"
+}
+
+show_latest() {
+    local running latest arch candidate
+    running=$(uname -r)
+    mapfile -t releases < <(kernel_releases)
+    ((${#releases[@]})) || { warn "No kernel images found in ${BOOT_DIR}."; return; }
+    latest="${releases[-1]}"
+    printf '\n%sLatest kernel%s\n' "$BOLD" "$RESET"
+    printf '  Latest installed: %s\n' "$latest"
+    if [[ "$latest" == "$running" ]]; then
+        ok "You are running the latest installed kernel."
+    else
+        warn "Running ${running}, which is not the latest installed kernel."
+    fi
+    if have apt-cache; then
+        arch=$(dpkg --print-architecture)
+        candidate=$(LC_ALL=C apt-cache policy "linux-image-${arch}" 2>/dev/null | awk '/Candidate:/ {print $2}')
+        printf '  Repository candidate (linux-image-%s): %s\n' "$arch" "${candidate:-unknown}"
+        info "  Based on the last 'apt update'; backports may offer newer versions."
+    fi
+}
+
+# Every release that has an image, a module directory or a linux-image package.
+all_releases() {
+    {
+        kernel_releases
+        local d
+        for d in "$MODULES_DIR"/*/; do
+            [[ -d "$d" ]] && basename "$d"
+        done
+        dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-image-[0-9]*' 2>/dev/null \
+            | awk '$1 != "not-installed" && $1 != "config-files" && $2 !~ /-(dbg|dbgsym|unsigned)$/ {sub(/^linux-image-/, "", $2); print $2}'
+    } | version_sort
+}
+
+# Print one line per problem found for a release. No output means healthy.
+kernel_problems() {
+    local rel="$1" pkg status module
+    pkg=$(kernel_package_for "$rel")
+    status=$(package_status "$pkg")
+
+    if [[ ! -e "${BOOT_DIR}/vmlinuz-${rel}" ]]; then
+        if [[ "$status" == "unknown" || "$status" == "not-installed" || "$status" == "config-files" ]]; then
+            echo "leftover module directory: no kernel image or installed package"
+            return 0
+        fi
+        echo "kernel image missing from ${BOOT_DIR}"
+    fi
+    [[ "$status" == "installed" ]] || echo "package state is '${status}' (${pkg:-no owning package})"
+    # A kernel is split over several packages; any of them can be left half done.
+    local part part_status
+    for part in "linux-image-${rel}" "linux-binary-${rel}" "linux-modules-${rel}" "linux-headers-${rel}"; do
+        [[ "$part" == "$pkg" ]] && continue
+        part_status=$(dpkg-query -W -f='${db:Status-Status}' "$part" 2>/dev/null || true)
+        case "$part_status" in
+            half-configured|half-installed|unpacked|triggers-awaited|triggers-pending)
+                echo "package state is '${part_status}' (${part})" ;;
+        esac
+    done
+    [[ -s "${BOOT_DIR}/initrd.img-${rel}" ]] || echo "initramfs missing or empty"
+    [[ -e "${BOOT_DIR}/config-${rel}" ]] || echo "kernel config file missing"
+    if [[ ! -d "${MODULES_DIR}/${rel}" ]]; then
+        echo "modules directory missing"
+    elif [[ ! -s "${MODULES_DIR}/${rel}/modules.dep" ]]; then
+        echo "module dependency index (modules.dep) missing or empty"
+    fi
+    if [[ -r "$GRUB_CFG" ]] && ! find_grub_id_for_kernel "$rel" >/dev/null; then
+        echo "no GRUB menu entry"
+    fi
+    if have dkms; then
+        # A DKMS module installed for any kernel should be installed for this one too.
+        local dkms_out
+        dkms_out=$(dkms status 2>/dev/null || true)
+        while read -r module; do
+            [[ -n "$module" ]] || continue
+            awk -F'[,:] *' -v m="$module" -v r="$rel" \
+                '$1 == m && $2 == r && /: *installed/ {found=1} END {exit !found}' <<<"$dkms_out" \
+                || echo "DKMS module ${module} not installed"
+        done < <(awk -F'[,:] *' '/: *installed/ {print $1}' <<<"$dkms_out" | sort -u)
+    fi
+}
+
+show_misconfigured() {
+    local rel problems line count=0
+    printf '\n%sMisconfigured kernels%s\n' "$BOLD" "$RESET"
+    [[ -r "$GRUB_CFG" ]] || warn "Cannot read ${GRUB_CFG}; skipping GRUB entry checks."
+    mapfile -t found < <(all_releases)
+    for rel in "${found[@]}"; do
+        problems=$(kernel_problems "$rel")
+        [[ -n "$problems" ]] || continue
+        ((count+=1))
+        bad "$rel"
+        while IFS= read -r line; do printf '       - %s\n' "$line"; done <<<"$problems"
+    done
+    ((count)) || ok "No problems found in ${#found[@]} kernel(s)."
+}
+
+# Turn a list number into its release; anything else is returned unchanged.
+resolve_choice() {
+    local choice="$1"
+    shift
+    local list=("$@")
+    if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#list[@]})); then
+        printf '%s' "${list[choice-1]}"
+    else
+        printf '%s' "$choice"
+    fi
+}
+
+configure_kernel() {
+    local rel pkg status problems reinstall=0 mode i headers=""
+    show_misconfigured
+    mapfile -t found < <(all_releases)
+    printf '\nAvailable releases:\n'
+    for i in "${!found[@]}"; do printf '  %2d) %s\n' "$((i+1))" "${found[i]}"; done
+    read -r -p "Kernel number or release to configure (blank to cancel): " rel
+    [[ -n "$rel" ]] || return 0
+    rel=$(resolve_choice "$rel" "${found[@]}")
+    contains "$rel" "${found[@]}" || die "Unknown release."
+    pkg=$(kernel_package_for "$rel")
+    status=$(package_status "$pkg")
+    problems=$(kernel_problems "$rel")
+    if [[ "$problems" == leftover* ]]; then
+        die "${rel} has only leftover modules; there is no kernel to configure. Nothing changed."
+    fi
+    [[ -n "$pkg" ]] || die "No package owns ${rel} (custom build?). Configure it with its own build tooling."
+    [[ -e "${BOOT_DIR}/vmlinuz-${rel}" && -d "${MODULES_DIR}/${rel}" \
+        && -e "${BOOT_DIR}/config-${rel}" && "$status" == "installed" ]] || reinstall=1
+    [[ -s "${BOOT_DIR}/initrd.img-${rel}" ]] && mode="-u" || mode="-c"
+    for cmd in depmod update-initramfs update-grub; do
+        have "$cmd" || die "${cmd} not found."
+    done
+
+    # DKMS can only build modules when the matching headers are present.
+    if have dkms && [[ "$problems" == *"DKMS module"* && ! -e "${MODULES_DIR}/${rel}/build/Makefile" ]]; then
+        if apt-cache show "linux-headers-${rel}" >/dev/null 2>&1; then
+            headers="linux-headers-${rel}"
+        else
+            warn "linux-headers-${rel} is not available from apt, so DKMS modules cannot be built for this kernel."
+        fi
+    fi
+
+    printf '\nPlan for %s:\n' "$rel"
+    info "  - dpkg --configure -a"
+    ((reinstall)) && info "  - apt-get install --reinstall ${pkg}"
+    info "  - depmod ${rel}"
+    [[ -n "$headers" ]] && info "  - apt-get install ${headers}"
+    have dkms && info "  - dkms autoinstall -k ${rel}"
+    info "  - update-initramfs ${mode} -k ${rel}"
+    info "  - update-grub"
+    df -h "$BOOT_DIR"
+    confirm "Apply this plan?" || return 0
+
+    backup_grub_state >/dev/null
+    # On a broken kernel this often fails until the steps below are done, so carry on.
+    dpkg --configure -a || warn "Some packages could not be configured yet; will retry after repairs."
+    if ((reinstall)); then
+        apt-get install --reinstall "$pkg" || warn "Reinstall of ${pkg} failed; continuing with repairs."
+    fi
+    if [[ -n "$headers" ]]; then
+        apt-get install "$headers" || warn "Could not install ${headers}."
+    fi
+    depmod "$rel"
+    if have dkms; then
+        dkms autoinstall -k "$rel" || warn "DKMS build failed; check that linux-headers-${rel} is installed."
+    fi
+    # An empty initramfs must be removed before it can be created again.
+    if [[ "$mode" == "-c" ]]; then rm -f "${BOOT_DIR}/initrd.img-${rel}"; fi
+    # The reinstall step may already have created it.
+    [[ -s "${BOOT_DIR}/initrd.img-${rel}" ]] && mode="-u"
+    update-initramfs "$mode" -k "$rel"
+    dpkg --configure -a || warn "Packages are still not fully configured; read the dpkg errors above."
+    grub_update
+
+    problems=$(kernel_problems "$rel")
+    if [[ -z "$problems" ]]; then
+        ok "${rel} is properly configured."
+    else
+        warn "Problems remain for ${rel}:"
+        printf '%s\n' "$problems"
+    fi
+    log "Ran configure for kernel: $rel"
+}
+
 health_check() {
-    local running rel pkg status
+    local running
     running=$(uname -r)
     printf '\n%sSystem health checks%s\n' "$BOLD" "$RESET"
     [[ -s "$GRUB_CFG" ]] && ok "GRUB configuration exists" || bad "GRUB configuration missing/empty"
@@ -235,28 +446,31 @@ backup_grub_state() {
 
 grub_update() {
     have update-grub || die "update-grub not found."
-    update-grub
-    [[ -s "$GRUB_CFG" ]] || die "GRUB configuration was not generated."
+    update-grub || return 1
+    [[ -s "$GRUB_CFG" ]] || { bad "GRUB configuration was not generated."; return 1; }
 }
 
+# Sets SELECTED_RELEASE and SELECTED_GRUB_ID. Do not call in a subshell.
 select_kernel() {
     local rel id
     mapfile -t releases < <(kernel_releases)
     ((${#releases[@]})) || die "No installed kernel images found."
     show_kernels
-    read -r -p "Enter exact kernel release to select: " rel
-    [[ " ${releases[*]} " == *" ${rel} "* ]] || die "That release is not in the installed kernel image list."
-    [[ -e "/boot/initrd.img-${rel}" ]] || die "Refusing: initramfs for ${rel} is missing."
-    [[ -d "/lib/modules/${rel}" ]] || die "Refusing: modules for ${rel} are missing."
+    read -r -p "Kernel number (# column) or release: " rel
+    rel=$(resolve_choice "$rel" "${releases[@]}")
+    contains "$rel" "${releases[@]}" || die "That release is not in the installed kernel image list."
+    [[ -s "${BOOT_DIR}/initrd.img-${rel}" ]] || die "Refusing: initramfs for ${rel} is missing."
+    [[ -d "${MODULES_DIR}/${rel}" ]] || die "Refusing: modules for ${rel} are missing."
     id=$(find_grub_id_for_kernel "$rel" 2>/dev/null || true)
     [[ -n "$id" ]] || die "Cannot identify an exact GRUB menuentry ID for ${rel}. No changes made."
-    printf '%s\n' "$rel" "$id"
+    SELECTED_RELEASE="$rel"
+    SELECTED_GRUB_ID="$id"
 }
 
 switch_once() {
     local rel id
-    mapfile -t selected < <(select_kernel)
-    rel="${selected[0]}"; id="${selected[1]}"
+    select_kernel
+    rel="$SELECTED_RELEASE"; id="$SELECTED_GRUB_ID"
     have grub-reboot || die "grub-reboot not found."
     have grub-editenv || die "grub-editenv not found."
     info "One-time target: $rel"
@@ -288,16 +502,16 @@ anchor_kernel() {
     rel="$SELECTED_RELEASE"; id="$SELECTED_GRUB_ID"
     have grub-set-default || die "grub-set-default not found."
     have grub-editenv || die "grub-editenv not found."
-    [[ -w /boot/grub ]] || die "/boot/grub is not writable."
+    [[ -w "$(dirname "$GRUB_ENV")" ]] || die "$(dirname "$GRUB_ENV") is not writable."
     backup=$(backup_grub_state)
     original_default=$(read_grub_var GRUB_DEFAULT)
     original_saved=$(grub-editenv "$GRUB_ENV" list 2>/dev/null | sed -n 's/^saved_entry=//p' | head -n1)
     {
-        printf 'target_release=%s\n' "$rel"
-        printf 'target_id=%s\n' "$id"
-        printf 'backup_dir=%s\n' "$backup"
-        printf 'original_default=%s\n' "$original_default"
-        printf 'original_saved=%s\n' "$original_saved"
+        printf 'target_release=%q\n' "$rel"
+        printf 'target_id=%q\n' "$id"
+        printf 'backup_dir=%q\n' "$backup"
+        printf 'original_default=%q\n' "$original_default"
+        printf 'original_saved=%q\n' "$original_saved"
         printf 'created_at=%s\n' "$(date -Is)"
     } > "${ANCHOR_STATE}.tmp"
     chmod 600 "${ANCHOR_STATE}.tmp"
@@ -395,7 +609,7 @@ MENU
                 mapfile -t releases < <(kernel_releases)
                 show_kernels
                 read -r -p "Exact kernel release: " rel
-                [[ " ${releases[*]} " == *" ${rel} "* ]] || { warn "Unknown release."; continue; }
+                contains "$rel" "${releases[@]}" || { warn "Unknown release."; continue; }
                 have update-initramfs || { warn "update-initramfs unavailable."; continue; }
                 confirm "Run update-initramfs -u -k '$rel'?" && update-initramfs -u -k "$rel"
                 ;;
@@ -408,7 +622,7 @@ MENU
                 mapfile -t releases < <(kernel_releases)
                 show_kernels
                 read -r -p "Exact kernel release: " rel
-                [[ " ${releases[*]} " == *" ${rel} "* ]] || { warn "Unknown release."; continue; }
+                contains "$rel" "${releases[@]}" || { warn "Unknown release."; continue; }
                 confirm "Run dkms autoinstall -k '$rel'?" && dkms autoinstall -k "$rel"
                 ;;
             4)
@@ -418,6 +632,16 @@ MENU
             *) warn "Invalid choice." ;;
         esac
     done
+}
+
+run_action() {
+    # Run in a subshell so a failed action returns to the menu instead of quitting.
+    local rc
+    set +e
+    ( set -e; "$@" )
+    rc=$?
+    set -e
+    ((rc == 0)) || warn "Action did not complete (exit ${rc})."
 }
 
 main_menu() {
@@ -431,31 +655,42 @@ main_menu() {
             printf '%sAnchored: %s%s\n' "$GREEN" "${target_release:-unknown}" "$RESET"
         fi
         cat <<'MENU'
-  1) List all installed kernels (latest / N-1 / current)
-  2) Kernel health checks
-  3) Performance and boot snapshot
-  4) Export full diagnostic report
-  5) Switch kernel for next boot (one-time)
-  6) Anchor selected kernel (persistent GRUB default)
-  7) Unanchor (restore original pre-anchor GRUB default)
-  8) Interactive repair actions
-  0) Exit
+   1) List all installed kernels
+   2) Show current kernel
+   3) Show latest kernel
+   4) Show misconfigured kernels
+   5) Configure a kernel properly (repair)
+   6) Kernel health checks
+   7) Performance and boot snapshot
+   8) Export full diagnostic report
+   9) Switch kernel for next boot (one-time)
+  10) Anchor selected kernel (persistent GRUB default)
+  11) Unanchor (restore original pre-anchor GRUB default)
+  12) Individual repair actions
+   0) Exit
 MENU
-        read -r -p "Choose: " choice
+        read -r -p "Choose: " choice || exit 0
         case "$choice" in
-            1) show_kernels ;;
-            2) health_check ;;
-            3) performance_snapshot ;;
-            4) system_snapshot ;;
-            5) switch_once ;;
-            6) anchor_kernel ;;
-            7) unanchor_kernel ;;
-            8) repair_menu ;;
+            1) run_action show_kernels ;;
+            2) run_action show_current ;;
+            3) run_action show_latest ;;
+            4) run_action show_misconfigured ;;
+            5) run_action configure_kernel ;;
+            6) run_action health_check ;;
+            7) run_action performance_snapshot ;;
+            8) run_action system_snapshot ;;
+            9) run_action switch_once ;;
+            10) run_action anchor_kernel ;;
+            11) run_action unanchor_kernel ;;
+            12) run_action repair_menu ;;
             0) exit 0 ;;
             *) warn "Invalid choice." ;;
         esac
     done
 }
+
+# Skip startup when sourced (for testing individual functions).
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 need_root
 check_os
