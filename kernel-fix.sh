@@ -16,7 +16,7 @@ IFS=$'\n\t'
 # Our own state and log files are restricted explicitly.
 umask 022
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 STATE_DIR="/var/lib/kernel-fix"
 BACKUP_DIR="${STATE_DIR}/backups"
 ANCHOR_STATE="${STATE_DIR}/anchor-state"
@@ -293,28 +293,77 @@ show_misconfigured() {
     ((count)) || ok "No problems found in ${#found[@]} kernel(s)."
 }
 
-# Turn a list number into its release; anything else is returned unchanged.
-resolve_choice() {
-    local choice="$1"
+# Arrow-key selector in plain bash. Usage: tui_select "Title" "label|description"...
+# Sets TUI_INDEX (0-based). Returns 1 if the user cancels.
+# Without an interactive terminal it falls back to a numbered prompt.
+tui_select() {
+    local title="$1" key rest i cur=0 n label desc line
     shift
-    local list=("$@")
-    if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#list[@]})); then
-        printf '%s' "${list[choice-1]}"
-    else
-        printf '%s' "$choice"
+    local items=("$@")
+    n=${#items[@]}
+    if [[ ! -t 0 || ! -t 2 || "${TERM:-dumb}" == "dumb" ]]; then
+        printf '\n%s\n' "$title" >&2
+        for i in "${!items[@]}"; do
+            printf '  %2d) %-26s %s\n' "$((i+1))" "${items[i]%%|*}" "${items[i]#*|}" >&2
+        done
+        read -r -p "Number (blank to cancel): " key || return 1
+        [[ "$key" =~ ^[1-9][0-9]*$ ]] && ((key <= n)) || return 1
+        TUI_INDEX=$((key-1))
+        return 0
     fi
+    printf '\n%s%s%s\n' "$BOLD" "$title" "$RESET" >&2
+    printf 'Up/Down or j/k to move, Enter to select, q to go back\n' >&2
+    while true; do
+        for i in "${!items[@]}"; do
+            label="${items[i]%%|*}"; desc="${items[i]#*|}"
+            printf -v line ' %-26s %s' "$label" "$desc"
+            # Cut to the terminal width: a wrapped line would break the redraw.
+            line="${line:0:$(( ${COLUMNS:-80} - 1 ))}"
+            if ((i == cur)); then
+                printf '\r\033[K\033[7m%s\033[0m\n' "$line" >&2
+            else
+                printf '\r\033[K%s\n' "$line" >&2
+            fi
+        done
+        IFS= read -rsn1 key || return 1
+        if [[ "$key" == $'\033' ]]; then
+            rest=""
+            IFS= read -rsn2 -t 0.2 rest || true
+            key+="$rest"
+        fi
+        case "$key" in
+            $'\033[A'|$'\033OA'|k) cur=$(( (cur - 1 + n) % n )) ;;
+            $'\033[B'|$'\033OB'|j) cur=$(( (cur + 1) % n )) ;;
+            "") TUI_INDEX=$cur; return 0 ;;
+            q|$'\033') return 1 ;;
+        esac
+        printf '\033[%dA' "$n" >&2
+    done
+}
+
+# Choose a release from the arguments; sets PICKED_RELEASE. Returns 1 on cancel.
+pick_release() {
+    local rel running items=() note
+    running=$(uname -r)
+    for rel in "$@"; do
+        if [[ ! -e "${BOOT_DIR}/vmlinuz-${rel}" ]]; then note="no kernel image"
+        elif [[ ! -s "${BOOT_DIR}/initrd.img-${rel}" ]]; then note="BROKEN: no initramfs"
+        else note="installed"
+        fi
+        [[ "$rel" == "$running" ]] && note="${note}, running now"
+        items+=("${rel}|${note}")
+    done
+    tui_select "Select a kernel" "${items[@]}" || return 1
+    local list=("$@")
+    PICKED_RELEASE="${list[TUI_INDEX]}"
 }
 
 configure_kernel() {
-    local rel pkg status problems reinstall=0 mode i headers=""
+    local rel pkg status problems reinstall=0 mode headers=""
     show_misconfigured
     mapfile -t found < <(all_releases)
-    printf '\nAvailable releases:\n'
-    for i in "${!found[@]}"; do printf '  %2d) %s\n' "$((i+1))" "${found[i]}"; done
-    read -r -p "Kernel number or release to configure (blank to cancel): " rel
-    [[ -n "$rel" ]] || return 0
-    rel=$(resolve_choice "$rel" "${found[@]}")
-    contains "$rel" "${found[@]}" || die "Unknown release."
+    pick_release "${found[@]}" || return 0
+    rel="$PICKED_RELEASE"
     pkg=$(kernel_package_for "$rel")
     status=$(package_status "$pkg")
     problems=$(kernel_problems "$rel")
@@ -456,9 +505,8 @@ select_kernel() {
     mapfile -t releases < <(kernel_releases)
     ((${#releases[@]})) || die "No installed kernel images found."
     show_kernels
-    read -r -p "Kernel number (# column) or release: " rel
-    rel=$(resolve_choice "$rel" "${releases[@]}")
-    contains "$rel" "${releases[@]}" || die "That release is not in the installed kernel image list."
+    pick_release "${releases[@]}" || die "No kernel selected. No changes made."
+    rel="$PICKED_RELEASE"
     [[ -s "${BOOT_DIR}/initrd.img-${rel}" ]] || die "Refusing: initramfs for ${rel} is missing."
     [[ -d "${MODULES_DIR}/${rel}" ]] || die "Refusing: modules for ${rel} are missing."
     id=$(find_grub_id_for_kernel "$rel" 2>/dev/null || true)
@@ -592,44 +640,40 @@ performance_snapshot() {
 }
 
 repair_menu() {
-    local choice
+    local rel
     while true; do
-        cat <<'MENU'
-
-Repair actions (each requires confirmation)
-  1) Rebuild initramfs for a selected installed kernel
-  2) Reconfigure pending dpkg packages
-  3) Rebuild DKMS modules for a selected installed kernel
-  4) Regenerate GRUB configuration
-  0) Back
-MENU
-        read -r -p "Choose: " choice
-        case "$choice" in
-            1)
-                mapfile -t releases < <(kernel_releases)
-                show_kernels
-                read -r -p "Exact kernel release: " rel
-                contains "$rel" "${releases[@]}" || { warn "Unknown release."; continue; }
+        tui_select "Repair actions (each asks before changing anything)" \
+            "Rebuild initramfs|Fixes 'unable to mount root fs' panics" \
+            "Finish package setup|Completes half-configured packages" \
+            "Rebuild DKMS modules|Rebuilds add-on drivers for a kernel" \
+            "Regenerate GRUB menu|Refreshes the boot menu entries" \
+            "Back|Return to the main menu" || return 0
+        case "$TUI_INDEX" in
+            0)
                 have update-initramfs || { warn "update-initramfs unavailable."; continue; }
-                confirm "Run update-initramfs -u -k '$rel'?" && update-initramfs -u -k "$rel"
+                mapfile -t releases < <(kernel_releases)
+                pick_release "${releases[@]}" || continue
+                rel="$PICKED_RELEASE"
+                # -c creates a missing initramfs, -u updates an existing one.
+                local mode="-u"
+                [[ -e "${BOOT_DIR}/initrd.img-${rel}" ]] || mode="-c"
+                confirm "Run update-initramfs ${mode} -k '$rel'?" && update-initramfs "$mode" -k "$rel"
                 ;;
-            2)
+            1)
                 have dpkg || { warn "dpkg unavailable."; continue; }
                 confirm "Run dpkg --configure -a?" && dpkg --configure -a
                 ;;
-            3)
+            2)
                 have dkms || { warn "DKMS is not installed."; continue; }
                 mapfile -t releases < <(kernel_releases)
-                show_kernels
-                read -r -p "Exact kernel release: " rel
-                contains "$rel" "${releases[@]}" || { warn "Unknown release."; continue; }
+                pick_release "${releases[@]}" || continue
+                rel="$PICKED_RELEASE"
                 confirm "Run dkms autoinstall -k '$rel'?" && dkms autoinstall -k "$rel"
                 ;;
-            4)
+            3)
                 confirm "Run update-grub?" && grub_update
                 ;;
-            0) return ;;
-            *) warn "Invalid choice." ;;
+            4) return 0 ;;
         esac
     done
 }
@@ -645,7 +689,9 @@ run_action() {
 }
 
 main_menu() {
-    local choice
+    local actions=(show_misconfigured configure_kernel switch_once show_kernels show_current
+        show_latest anchor_kernel unanchor_kernel health_check performance_snapshot
+        system_snapshot repair_menu)
     while true; do
         printf '\n%s%s kernel-fix.sh v%s %s\n' "$BOLD" "$BLUE" "$VERSION" "$RESET"
         printf 'Running kernel: %s\n' "$(uname -r)"
@@ -654,38 +700,26 @@ main_menu() {
             source "$ANCHOR_STATE"
             printf '%sAnchored: %s%s\n' "$GREEN" "${target_release:-unknown}" "$RESET"
         fi
-        cat <<'MENU'
-   1) List all installed kernels
-   2) Show current kernel
-   3) Show latest kernel
-   4) Show misconfigured kernels
-   5) Configure a kernel properly (repair)
-   6) Kernel health checks
-   7) Performance and boot snapshot
-   8) Export full diagnostic report
-   9) Switch kernel for next boot (one-time)
-  10) Anchor selected kernel (persistent GRUB default)
-  11) Unanchor (restore original pre-anchor GRUB default)
-  12) Individual repair actions
-   0) Exit
-MENU
-        read -r -p "Choose: " choice || exit 0
-        case "$choice" in
-            1) run_action show_kernels ;;
-            2) run_action show_current ;;
-            3) run_action show_latest ;;
-            4) run_action show_misconfigured ;;
-            5) run_action configure_kernel ;;
-            6) run_action health_check ;;
-            7) run_action performance_snapshot ;;
-            8) run_action system_snapshot ;;
-            9) run_action switch_once ;;
-            10) run_action anchor_kernel ;;
-            11) run_action unanchor_kernel ;;
-            12) run_action repair_menu ;;
-            0) exit 0 ;;
-            *) warn "Invalid choice." ;;
-        esac
+        info "Kernel panic? Boot an older kernel, then do steps 1, 2 and 3 in order."
+        tui_select "Main menu" \
+            "1. Find broken kernels|Lists what is wrong with each kernel" \
+            "2. Repair a kernel|Fixes half-configured or broken kernel" \
+            "3. Try a kernel once|Boots it next restart only" \
+            "List kernels|All installed kernels and their state" \
+            "Current kernel|The kernel running right now" \
+            "Latest kernel|Newest installed and newest available" \
+            "Set default kernel|Always boot the kernel you choose" \
+            "Undo default kernel|Restore the earlier boot default" \
+            "Health check|Boot files, packages and error logs" \
+            "Performance snapshot|Boot time, CPU, warnings, disk space" \
+            "Save diagnostic report|Write system details to a file" \
+            "Single repair actions|Run one repair step at a time" \
+            "Exit|Quit without doing anything more" || exit 0
+        ((TUI_INDEX < ${#actions[@]})) || exit 0
+        run_action "${actions[TUI_INDEX]}"
+        if [[ -t 0 && "${actions[TUI_INDEX]}" != repair_menu ]]; then
+            read -r -p "Press Enter to return to the menu..." _ || exit 0
+        fi
     done
 }
 
