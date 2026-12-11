@@ -148,6 +148,19 @@ find_grub_id_for_kernel() {
     return 1
 }
 
+# Markers for a release. NEWEST and N-1 go by version number only, never by
+# which kernel is running: after booting an old kernel to recover, N-1 is still
+# the second-newest installed one.
+kernel_marker() {
+    local rel="$1" marker="" list
+    mapfile -t list < <(kernel_releases)
+    local n=${#list[@]}
+    ((n >= 1)) && [[ "$rel" == "${list[n-1]}" ]] && marker="NEWEST"
+    ((n >= 2)) && [[ "$rel" == "${list[n-2]}" ]] && marker="N-1"
+    [[ "$rel" == "$(uname -r)" ]] && marker="${marker:+$marker,}CURRENT"
+    printf '%s' "$marker"
+}
+
 show_kernels() {
     local running latest nminus rel pkg status date initrd modules grubid marker
     running=$(uname -r)
@@ -171,14 +184,11 @@ show_kernels() {
         grubid=$(find_grub_id_for_kernel "$rel" 2>/dev/null || true)
         [[ -n "$grubid" ]] && grub="found" || grub="not found"
         [[ -r "$GRUB_CFG" ]] || grub="unreadable"
-        marker=""
-        [[ "$rel" == "$running" ]] && marker="CURRENT"
-        [[ -n "$nminus" && "$rel" == "$nminus" ]] && marker="${marker:+$marker,}N-1"
-        [[ "$rel" == "$latest" ]] && marker="${marker:+$marker,}LATEST"
+        marker=$(kernel_marker "$rel")
         printf '%-3s %-24s %-13s %-13s %-10s %-10s %s %s\n' \
             "$i" "$rel" "$date" "${status:0:13}" "$initrd" "$modules" "$grub" "$marker"
     done
-    printf '\nRunning kernel: %s\nLatest image:   %s\nN-1 image:      %s\n' \
+    printf '\nCurrent (running): %s\nNewest installed:  %s\nN-1 (2nd newest):  %s\n' \
         "$running" "$latest" "${nminus:-not available}"
     if [[ -r "$GRUB_ENV" ]] && have grub-editenv; then
         printf 'GRUB environment: '
@@ -343,15 +353,14 @@ tui_select() {
 
 # Choose a release from the arguments; sets PICKED_RELEASE. Returns 1 on cancel.
 pick_release() {
-    local rel running items=() note
-    running=$(uname -r)
+    local rel items=() note marker
     for rel in "$@"; do
         if [[ ! -e "${BOOT_DIR}/vmlinuz-${rel}" ]]; then note="no kernel image"
         elif [[ ! -s "${BOOT_DIR}/initrd.img-${rel}" ]]; then note="BROKEN: no initramfs"
         else note="installed"
         fi
-        [[ "$rel" == "$running" ]] && note="${note}, running now"
-        items+=("${rel}|${note}")
+        marker=$(kernel_marker "$rel")
+        items+=("${rel}|${marker:+[$marker] }${note}")
     done
     tui_select "Select a kernel" "${items[@]}" || return 1
     local list=("$@")
